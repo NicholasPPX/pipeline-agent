@@ -429,7 +429,67 @@
     if (text) text.textContent = v.filled + ' / ' + v.total;
   }
 
-  /* ---------------- 核心流程：提问 ---------------- */
+  /* ---------------- 核心流程：提问（POST + SSE 6 步） ---------------- */
+  function applySession(snap) {
+    const s = cur();
+    if (!s || !snap) return;
+    if (snap.agentId) s.agentId = snap.agentId;
+    if (snap.values && Object.keys(snap.values).length) s.values = snap.values;
+    if (typeof snap.confidence === 'number') s.confidence = snap.confidence;
+    if (snap.computed) s.computed = snap.computed;
+    renderSidebar();
+    renderPanel();
+    renderSuggestions();
+  }
+
+  function finalize() {
+    state.busy = false;
+    $('sendBtn').disabled = false;
+    scrollBottom();
+  }
+
+  function markRemainingSkip(steps, fromIndex) {
+    for (let i = fromIndex; i < steps.length; i++) {
+      if (steps[i].status === 'pending' || steps[i].status === 'running') {
+        steps[i].status = 'skip';
+        steps[i].detail = '前置步骤未完成';
+      }
+    }
+  }
+
+  function errorNotice(msg) {
+    return '<div class="notice"><div class="notice-title">请求失败</div><div>' + esc(msg) + '</div></div>';
+  }
+
+  function needsParamsHtml(agentId, validation, actions, titleText) {
+    const agent = AGENTS[agentId];
+    const v = validation || {};
+    const missing = (v.missing || []).map(function (k) {
+      const p = agent.params.filter(function (x) { return x.key === k; })[0];
+      return p ? p : { name: k, unit: '—' };
+    });
+    const acts = actions || ['fill', 'focus'];
+    return '<p>' + (titleText || ('已为您选择 <b>' + esc(agent.name) + '</b>，参数卡片已生成在右侧。')) + '</p>' +
+      '<div class="notice"><div class="notice-title">待补充参数</div>' +
+      '<div class="missing-chips">' + missing.map(function (p) {
+        return '<span class="missing-chip">' + esc(p.name) + (p.unit !== '—' ? '（' + esc(p.unit) + '）' : '') + '</span>';
+      }).join('') + '</div>' +
+      (v.outOfRange && v.outOfRange.length ? '<div style="margin-top:8px">越界项：' + v.outOfRange.map(function (x) {
+        const p = agent.params.filter(function (y) { return y.key === x.key; })[0];
+        return esc(p ? p.name : x.key) + ' = ' + esc(x.value) + '（要求 ' + x.min + ' ~ ' + x.max + '）';
+      }).join('；') + '</div>' : '') +
+      (v.badType && v.badType.length ? '<div style="margin-top:8px">格式错误：' + v.badType.map(function (x) {
+        const p = agent.params.filter(function (y) { return y.key === x.key; })[0];
+        return esc(p ? p.name : x.key) + '（' + esc(x.code || 'INVALID') + '）';
+      }).join('；') + '</div>' : '') +
+      (v.warnings && v.warnings.length ? '<div style="margin-top:8px">' + esc(v.warnings.join('；')) + '</div>' : '') +
+      '</div>' +
+      '<div class="msg-actions">' +
+      (acts.indexOf('fill') !== -1 ? '<button class="btn primary" data-act="fill">用推荐值补全缺失项</button>' : '') +
+      (acts.indexOf('focus') !== -1 ? '<button class="btn" data-act="focus">在右侧卡片填写</button>' : '') +
+      '</div>';
+  }
+
   async function handleAsk(text) {
     if (state.busy || !text.trim()) return;
     state.busy = true;
@@ -447,206 +507,88 @@
     if (s.agentId && NLU.detectRecalcIntent(text) &&
         Object.keys(NLU.extractParams(text, s.agentId).values).length === 0) {
       await handleRecalc(true);
-      state.busy = false;
-      $('sendBtn').disabled = false;
       return;
     }
 
     const shell = createAssistantShell();
-    const steps = [
-      { name: '意图识别 · 解析问题类别', status: 'running' },
-      { name: '智能体路由 · 选择智能体', status: 'pending' },
-      { name: '参数抽取 · 从提问中提取参数', status: 'pending' },
-      { name: '参数校验 · 完整性与取值范围', status: 'pending' },
-      { name: '模型推理 · 调用预测模型', status: 'pending' },
-      { name: '结果生成 · 输出预测结论', status: 'pending' }
-    ];
+    const steps = window.PipelineClient.CHAT_STEP_NAMES.map(function (name) {
+      return { name: name, status: 'pending' };
+    });
     renderSteps(shell.stepsEl, steps);
 
-    const step = async function (i, fn) {
-      steps[i].status = 'running';
-      renderSteps(shell.stepsEl, steps);
-      const t0 = performance.now();
-      await sleep(260 + Math.random() * 200);
-      const out = fn();
-      steps[i].status = out.status || 'done';
-      steps[i].detail = out.detail || '';
-      steps[i].time = Math.round(performance.now() - t0) + ' ms';
+    let lastResultPayload = null;
+    let lastValidation = null;
+    let failed = false;
+
+    function onStep(raw) {
+      const idx = raw.index;
+      if (idx < 0 || idx >= steps.length) return;
+      const ui = window.PipelineClient.toStepUI('chat', raw, s.agentId);
+      steps[idx] = ui;
+      if (idx === 3 && raw.payload) lastValidation = raw.payload;
+      if (idx === 5 && raw.payload) lastResultPayload = raw.payload;
+      // 实时更新参数卡片与顶部智能体状态
+      if (idx === 0 && raw.payload && typeof raw.payload.confidence === 'number') {
+        s.confidence = raw.payload.confidence;
+      }
+      if (idx === 1 && raw.payload && raw.payload.agentId) {
+        if (s.agentId !== raw.payload.agentId && !raw.payload.keptContext) {
+          s.agentId = raw.payload.agentId;
+          s.values = {}; s.result = null; s.computed = null;
+        }
+        renderSidebar(); renderSuggestions(); renderPanel();
+      }
+      if (idx === 2 && raw.payload && Array.isArray(raw.payload.extracted) && s.agentId) {
+        raw.payload.extracted.forEach(function (x) {
+          s.values[x.key] = { value: x.value, source: x.source || 'nlu' };
+        });
+        renderPanel();
+      }
       renderSteps(shell.stepsEl, steps);
       scrollBottom();
-      return out;
-    };
-
-    // 1 意图识别（已填写参数时锁定当前智能体，避免误切丢失参数）
-    const lock = !!s.agentId && Object.keys(s.values).length > 0;
-    const cls = NLU.classify(text, s.agentId, lock);
-    await step(0, function () {
-      if (!cls.agentId) {
-        return { status: 'warn', detail: '未识别到明确的工况类别，命中特征不足（最高得分 ' + cls.scores[0].score + '）' };
-      }
-      const tags = cls.evidence.slice(0, 8).map(function (e) {
-        return '<span class="tag hit">' + esc(e.k) + ' +' + e.w + '</span>';
-      }).join('');
-      return {
-        detail: '问题类别：<span class="tag agent">' + esc(CATEGORY[cls.agentId]) + '</span>' +
-          '置信度 <b>' + Math.round(cls.confidence * 100) + '%</b><br>' + (tags || '无显著特征词')
-      };
-    });
-
-    // 2 路由
-    if (!cls.agentId) {
-      steps[1].status = 'skip';
-      steps[1].detail = '无法确定目标智能体';
-      for (let i = 2; i < steps.length; i++) { steps[i].status = 'skip'; steps[i].detail = '前置步骤未完成'; }
-      renderSteps(shell.stepsEl, steps);
-      shell.textEl.innerHTML = '<p>没能判断出您要评估的工况类型。请补充关键信息，例如：</p>' +
-        '<div class="missing-chips">' + ORDER.map(function (id) {
-          return '<span class="missing-chip" style="cursor:pointer" data-q="' + esc(SAMPLE_Q[id]) + '">' + esc(AGENTS[id].name) + '</span>';
-        }).join('') + '</div>';
-      state.busy = false; $('sendBtn').disabled = false;
-      return;
     }
 
-    const switched = s.agentId && s.agentId !== cls.agentId;
-    await step(1, function () {
-      const scoreTags = cls.scores.map(function (x) {
-        return '<span class="tag' + (x.id === cls.agentId ? ' agent' : '') + '">' + esc(AGENTS[x.id].short) + ' ' + x.score + '</span>';
-      }).join('');
-      return {
-        status: cls.ambiguous ? 'warn' : 'done',
-        detail: '选中 <span class="tag agent">' + esc(AGENTS[cls.agentId].name) + '</span>' +
-          (switched ? '（已从「' + esc(AGENTS[s.agentId].short) + '」切换，参数已重置）' : '') +
-          (cls.keptContext ? '（沿用当前智能体，识别为参数补充）' : '') +
-          (cls.ambiguous ? '　<b>提示：候选得分接近，建议确认</b>' : '') + '<br>候选得分：' + scoreTags
-      };
-    });
-
-    if (switched || !s.agentId) {
-      s.agentId = cls.agentId;
-      s.values = {};
-      s.result = null;
-      s.computed = null;
-    }
-    s.confidence = cls.confidence;
-    renderSidebar();
-    renderSuggestions();
-
-    // 3 参数抽取
-    const ex = NLU.extractParams(text, s.agentId);
-    await step(2, function () {
-      const agent = AGENTS[s.agentId];
-      const hit = ex.details.map(function (d) {
-        const p = agent.params.filter(function (x) { return x.key === d.key; })[0];
-        return '<span class="tag' + (d.outOfRange ? ' bad' : ' hit') + '">' + esc(d.name) + ' = ' + esc(d.value) +
-          (p && p.unit !== '—' ? ' ' + esc(p.unit) : '') + '</span>';
-      }).join('');
-      const missN = agent.params.length - Object.keys(ex.values).length;
-      return {
-        status: missN > 0 ? 'warn' : 'done',
-        detail: '抽取到 <b>' + ex.details.length + '</b> / ' + agent.params.length + ' 项参数' +
-          (missN > 0 ? '，<b>' + missN + '</b> 项未在提问中给出' : '') + (hit ? '<br>' + hit : '')
-      };
-    });
-
-    // 合并参数
-    Object.keys(ex.values).forEach(function (k) {
-      s.values[k] = { value: ex.values[k].value, source: 'nlu' };
-    });
-    renderPanel();
-    renderSuggestions();
-
-    // 沿用当前智能体但提问里的参数属于其他智能体 → 给出提示，避免误切
-    let foreignHtml = '';
-    if (cls.keptContext && ex.details.length === 0) {
-      const foreign = [];
-      ORDER.forEach(function (id) {
-        if (id === s.agentId) return;
-        const e2 = NLU.extractParams(text, id);
-        if (e2.details.length) foreign.push({ id: id, names: e2.details.map(function (x) { return x.name; }) });
-      });
-      if (foreign.length) {
-        foreignHtml = '<div class="notice info"><div class="notice-title">参数不属于当前智能体</div>' +
-          '<div>' + foreign.map(function (f) {
-            return '「' + esc(f.names.join('、')) + '」属于 <b>' + esc(AGENTS[f.id].name) + '</b>';
-          }).join('；') + '。当前会话已锁定为「' + esc(AGENTS[s.agentId].name) + '」，参数未做改动。</div>' +
-          '<div style="margin-top:4px">如需切换，请直接说「切换到' + esc(AGENTS[foreign[0].id].name) + '」。</div></div>';
+    function onDone(done) {
+      applySession(done.session);
+      const status = done.status || 'failed';
+      if (status === 'complete') {
+        if (lastResultPayload && s.agentId) {
+          s.result = window.PipelineClient.resultView(s.agentId, lastResultPayload);
+          s.computed = JSON.parse(JSON.stringify(s.values));
+        }
+        shell.textEl.innerHTML = '<p>计算完成。' + esc(AGENTS[s.agentId] ? AGENTS[s.agentId].name : '模型') + ' 的预测结果如下：</p>';
+        shell.extraEl.innerHTML = s.result ? resultHtml(s.result) : '';
+        renderPanel();
+      } else if (status === 'needs_params') {
+        markRemainingSkip(steps, 4);
+        renderSteps(shell.stepsEl, steps);
+        shell.extraEl.innerHTML = needsParamsHtml(s.agentId, lastValidation, done.actions);
+      } else if (status === 'needs_intent') {
+        markRemainingSkip(steps, 1);
+        renderSteps(shell.stepsEl, steps);
+        shell.textEl.innerHTML = '<p>没能判断出您要评估的工况类型。请补充关键信息，例如：</p>' +
+          '<div class="missing-chips">' + ORDER.map(function (id) {
+            return '<span class="missing-chip" style="cursor:pointer" data-q="' + esc(SAMPLE_Q[id]) + '">' + esc(AGENTS[id].name) + '</span>';
+          }).join('') + '</div>';
+      } else {
+        markRemainingSkip(steps, 0);
+        renderSteps(shell.stepsEl, steps);
+        shell.extraEl.innerHTML = errorNotice(done.error || '模型侧处理失败');
       }
-    }
-
-    // 4 校验
-    const v = NLU.validate(s.agentId, s.values);
-    await step(3, function () {
-      const parts = [];
-      parts.push('已填 <b>' + v.filled + '</b> / ' + v.total);
-      if (v.missing.length) {
-        parts.push('缺失 <b>' + v.missing.length + '</b> 项：' + v.missing.slice(0, 10).map(function (p) {
-          return '<span class="tag miss">' + esc(p.name) + '</span>';
-        }).join('') + (v.missing.length > 10 ? ' 等' : ''));
-      }
-      if (v.outOfRange.length) {
-        parts.push('越界 <b>' + v.outOfRange.length + '</b> 项：' + v.outOfRange.map(function (x) {
-          return '<span class="tag bad">' + esc(x.param.name) + ' ' + x.value + '</span>';
-        }).join(''));
-      }
-      if (ex.warnings.length) {
-        parts.push('<span class="tag bad">' + esc(ex.warnings[0]) + '</span>');
-      }
-      return { status: v.ok ? 'done' : 'warn', detail: parts.join('<br>') };
-    });
-
-    if (!v.ok) {
-      steps[4].status = 'skip';
-      steps[4].detail = '参数不完整或越界，暂不调用模型';
-      steps[5].status = 'skip';
-      steps[5].detail = '等待参数补全';
-      renderSteps(shell.stepsEl, steps);
-
-      const agent = AGENTS[s.agentId];
-      shell.textEl.innerHTML = '<p>已为您选择 <b>' + esc(agent.name) + '</b>，参数卡片已生成在右侧。</p>' +
-        '<p>该模型需要 <b>' + agent.params.length + '</b> 项参数，提问中提供了 <b>' + v.filled + '</b> 项，' +
-        '其余 <b>' + (agent.params.length - v.filled) + '</b> 项需要补充（卡片上已高亮标出）。</p>';
-      shell.extraEl.innerHTML = foreignHtml +
-        '<div class="notice"><div class="notice-title">待补充参数</div>' +
-        '<div class="missing-chips">' + v.missing.map(function (p) {
-          return '<span class="missing-chip">' + esc(p.name) + (p.unit !== '—' ? '（' + esc(p.unit) + '）' : '') + '</span>';
-        }).join('') + '</div>' +
-        (v.outOfRange.length ? '<div style="margin-top:8px">越界项：' + v.outOfRange.map(function (x) {
-          return esc(x.param.name) + ' = ' + x.value + ' ' + esc(x.param.unit) + '（' + esc(x.msg) + '）';
-        }).join('；') + '</div>' : '') +
-        '</div>' +
-        '<div class="msg-actions">' +
-        '<button class="btn primary" data-act="fill">用推荐值补全缺失项</button>' +
-        '<button class="btn" data-act="focus">在右侧卡片填写</button>' +
-        '</div>';
       s.messages.push({ role: 'assistant' });
-      state.busy = false; $('sendBtn').disabled = false;
-      scrollBottom();
-      return;
+      finalize();
     }
 
-    // 5 推理
-    await step(4, function () {
-      return { detail: '调用 <span class="tag agent">' + esc(AGENTS[s.agentId].modelName) + '</span>，输入 ' +
-        AGENTS[s.agentId].params.length + ' 维特征向量 → 输出 ' + AGENTS[s.agentId].io.split('→ ')[1] + ' 维' };
-    });
+    function onError(e) {
+      failed = true;
+      markRemainingSkip(steps, 0);
+      renderSteps(shell.stepsEl, steps);
+      shell.extraEl.innerHTML = errorNotice(e && e.message ? e.message : '流式请求失败');
+      finalize();
+    }
 
-    const res = Models.run(s.agentId, plainValues(s));
-    s.result = res;
-    s.computed = JSON.parse(JSON.stringify(s.values));
-    await step(5, function () {
-      return { detail: res.outputs.map(function (o) {
-        return '<span class="tag hit">' + esc(o.name) + ' = ' + fmt(o.value, o.digits) + ' ' + esc(o.unit) + '</span>';
-      }).join('') };
-    });
-
-    shell.textEl.innerHTML = '<p>计算完成。' + esc(AGENTS[s.agentId].name) + ' 的预测结果如下：</p>';
-    shell.extraEl.innerHTML = foreignHtml + resultHtml(res);
-    renderPanel();
-    s.messages.push({ role: 'assistant' });
-
-    state.busy = false;
-    $('sendBtn').disabled = false;
-    scrollBottom();
+    await window.PipelineClient.chat(text, s, onStep, onDone, onError);
+    if (!failed && state.busy) finalize();
   }
 
   function plainValues(s) {
@@ -655,11 +597,15 @@
     return out;
   }
 
-  /* ---------------- 重新计算 ---------------- */
+  /* ---------------- 重新计算（POST + SSE 4 步） ---------------- */
   async function handleRecalc(alreadyAsked) {
-    if (state.busy && !alreadyAsked) return;
+    if (!alreadyAsked) {
+      if (state.busy) return;
+      state.busy = true;
+      $('sendBtn').disabled = true;
+    }
     const s = cur();
-    if (!s || !s.agentId) return;
+    if (!s || !s.agentId) { finalize(); return; }
     const agent = AGENTS[s.agentId];
     const v = NLU.validate(s.agentId, s.values);
 
@@ -677,12 +623,10 @@
           return esc(x.param.name) + '（' + esc(x.msg) + '）';
         }).join('；') + '</div>' : '') +
         '</div><div class="msg-actions"><button class="btn primary" data-act="fill">用推荐值补全缺失项</button></div>';
-      scrollBottom();
+      finalize();
       return;
     }
 
-    state.busy = true;
-    // 变更对比
     const changed = [];
     agent.params.forEach(function (p) {
       const now = s.values[p.key] ? String(s.values[p.key].value) : '';
@@ -697,74 +641,62 @@
     if (!alreadyAsked) appendUserMessage(label);
 
     const shell = createAssistantShell();
-    const steps = [
-      { name: '参数变更 · 对比上次计算', status: 'running' },
-      { name: '参数校验 · 完整性与取值范围', status: 'pending' },
-      { name: '模型推理 · 调用预测模型', status: 'pending' },
-      { name: '结果生成 · 输出预测结论', status: 'pending' }
-    ];
+    const steps = window.PipelineClient.RECALC_STEP_NAMES.map(function (name) {
+      return { name: name, status: 'pending' };
+    });
     renderSteps(shell.stepsEl, steps);
 
-    const step = async function (i, fn) {
-      steps[i].status = 'running';
-      renderSteps(shell.stepsEl, steps);
-      const t0 = performance.now();
-      await sleep(240 + Math.random() * 180);
-      const out = fn();
-      steps[i].status = out.status || 'done';
-      steps[i].detail = out.detail || '';
-      steps[i].time = Math.round(performance.now() - t0) + ' ms';
+    let lastResultPayload = null;
+    let lastValidation = null;
+    let failed = false;
+
+    function onStep(raw) {
+      const idx = raw.index;
+      if (idx < 0 || idx >= steps.length) return;
+      steps[idx] = window.PipelineClient.toStepUI('recalc', raw, s.agentId);
+      if (idx === 1 && raw.payload) lastValidation = raw.payload;
+      if (idx === 3 && raw.payload) lastResultPayload = raw.payload;
       renderSteps(shell.stepsEl, steps);
       scrollBottom();
-    };
+    }
 
-    await step(0, function () {
-      if (!s.computed) return { detail: '首次按卡片参数计算，共 <b>' + v.filled + '</b> 项参数' };
-      if (!changed.length) return { detail: '与上次计算相比参数没有变化' };
-      return {
-        detail: changed.map(function (c) {
-          return '<span class="tag miss">' + esc(c.p.name) + '：' + esc(c.from) + ' → ' + esc(c.to) +
-            (c.p.unit !== '—' ? ' ' + esc(c.p.unit) : '') + '</span>';
-        }).join('')
-      };
-    });
-
-    await step(1, function () {
-      return { detail: '已填 <b>' + v.filled + '</b> / ' + v.total + '，全部通过范围校验' };
-    });
-
-    await step(2, function () {
-      return { detail: '调用 <span class="tag agent">' + esc(agent.modelName) + '</span>，输入 ' +
-        agent.params.length + ' 维特征向量' };
-    });
-
-    const res = Models.run(s.agentId, plainValues(s));
-    const prev = s.result;
-    s.result = res;
-    s.computed = JSON.parse(JSON.stringify(s.values));
-
-    await step(3, function () {
-      const tags = res.outputs.map(function (o) {
-        let delta = '';
-        if (prev) {
-          const po = prev.outputs.filter(function (x) { return x.key === o.key; })[0];
-          if (po && po.value !== 0) {
-            const d = (o.value - po.value) / Math.abs(po.value) * 100;
-            delta = '（' + (d >= 0 ? '+' : '') + d.toFixed(1) + '%）';
-          }
+    function onDone(done) {
+      applySession(done.session);
+      const status = done.status || 'failed';
+      if (status === 'complete') {
+        if (lastResultPayload && s.agentId) {
+          s.result = window.PipelineClient.resultView(s.agentId, lastResultPayload);
         }
-        return '<span class="tag hit">' + esc(o.name) + ' = ' + fmt(o.value, o.digits) + ' ' + esc(o.unit) + delta + '</span>';
-      }).join('');
-      return { detail: tags };
-    });
+        s.computed = JSON.parse(JSON.stringify(s.values));
+        const changes = Array.isArray(done.changes) ? done.changes : [];
+        shell.textEl.innerHTML = '<p>已按最新参数重新计算' +
+          (changes.length ? '（变更 ' + changes.length + ' 项参数）' : '') + '：</p>';
+        shell.extraEl.innerHTML = s.result ? resultHtml(s.result) : '';
+        renderPanel();
+      } else if (status === 'needs_params') {
+        markRemainingSkip(steps, 2);
+        renderSteps(shell.stepsEl, steps);
+        shell.extraEl.innerHTML = needsParamsHtml(s.agentId, lastValidation, done.actions,
+          '<p>参数还不能满足计算要求：</p>');
+      } else {
+        markRemainingSkip(steps, 0);
+        renderSteps(shell.stepsEl, steps);
+        shell.extraEl.innerHTML = errorNotice(done.error || '模型侧处理失败');
+      }
+      s.messages.push({ role: 'assistant' });
+      finalize();
+    }
 
-    shell.textEl.innerHTML = '<p>已按最新参数重新计算' + (changed.length ? '（修改了 ' + changed.length + ' 项）' : '') + '：</p>';
-    shell.extraEl.innerHTML = resultHtml(res);
-    renderPanel();
-    s.messages.push({ role: 'assistant' });
+    function onError(e) {
+      failed = true;
+      markRemainingSkip(steps, 0);
+      renderSteps(shell.stepsEl, steps);
+      shell.extraEl.innerHTML = errorNotice(e && e.message ? e.message : '流式请求失败');
+      finalize();
+    }
 
-    state.busy = false;
-    scrollBottom();
+    await window.PipelineClient.recalculate(s, onStep, onDone, onError);
+    if (!failed && state.busy) finalize();
   }
 
   function fillDefaults() {
@@ -899,6 +831,15 @@
       const head = e.target.closest('.steps-head');
       if (head) head.parentElement.classList.toggle('expanded');
     });
+
+    // 退出登录（仅清除前端 token，不做主动失效）
+    const logout = $('logoutBtn');
+    if (logout) {
+      logout.addEventListener('click', function () {
+        window.PipelineAuth.clearToken();
+        location.href = window.PipelineAuth.apiUrl('/' + window.APP_CONFIG.loginPage);
+      });
+    }
   }
 
   function renderSuggestions() {
@@ -934,18 +875,23 @@
   }
 
   /* ---------------- 启动 ---------------- */
-  newSession();
-  bind();
-  renderSidebar();
-  renderPanel();
-  renderWelcome();
-  renderSuggestions();
+  function boot() {
+    newSession();
+    bind();
+    renderSidebar();
+    renderPanel();
+    renderWelcome();
+    renderSuggestions();
 
-  // 演示模式：index.html?demo=internal_corrosion 或 #demo=external_corrosion
-  const demoMatch = /[?&#]demo=([a-z_]+)/.exec(location.search + location.hash);
-  if (demoMatch && SAMPLE_Q[demoMatch[1]]) {
-    setTimeout(function () { handleAsk(SAMPLE_Q[demoMatch[1]]); }, 400);
+    // 演示模式：index.html?demo=internal_corrosion 或 #demo=external_corrosion
+    const demoMatch = /[?&#]demo=([a-z_]+)/.exec(location.search + location.hash);
+    if (demoMatch && SAMPLE_Q[demoMatch[1]]) {
+      setTimeout(function () { handleAsk(SAMPLE_Q[demoMatch[1]]); }, 400);
+    }
   }
 
-  window.__proto = { handleAsk: handleAsk, handleRecalc: handleRecalc, fillDefaults: fillDefaults, state: state };
+  window.__app = { handleAsk: handleAsk, handleRecalc: handleRecalc, fillDefaults: fillDefaults, state: state };
+  window.PipelineAuth.checkSession().then(function (user) {
+    if (user) boot();
+  });
 })();

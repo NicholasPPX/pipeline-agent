@@ -1,0 +1,40 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>登录 · 管道服役安全智能预测</title>
+<link rel="icon" href="assets/pipechina-logo.png">
+<link rel="stylesheet" href="css/app.css">
+<link rel="stylesheet" href="css/login.css">
+</head>
+<body class="login-page">
+<div class="login-wrap">
+  <div class="login-brand">
+    <img src="assets/pipechina-logo.png" alt="国家管网 PipeChina">
+    <div class="login-title">管道服役安全智能预测</div>
+    <div class="login-sub">智能体协同 · 应用端</div>
+  </div>
+  <div class="login-card">
+    <div class="login-tabs">
+      <button type="button" class="login-tab active" data-mode="login">登录</button>
+      <button type="button" class="login-tab" data-mode="register">注册</button>
+    </div>
+    <form id="loginForm" autocomplete="off">
+      <label class="login-label" for="username">用户名</label>
+      <input class="login-input" id="username" name="username" type="text" placeholder="4–32 位" required autofocus>
+
+      <label class="login-label" for="password">密码</label>
+      <input class="login-input" id="password" name="password" type="password" placeholder="8–64 位，含字母和数字" required>
+
+      <div class="login-error" id="loginError" hidden></div>
+      <button class="login-submit" id="submitBtn" type="submit">登录</button>
+    </form>
+    <div class="login-tip">账号由应用端管理，登录后可进入智能体对话</div>
+  </div>
+</div>
+<script src="js/config.js"></script>
+<script src="js/auth.js"></script>
+<script src="js/login.js"></script>
+</body>
+</html>
