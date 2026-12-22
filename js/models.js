@@ -1,5 +1,5 @@
 /* 模型推理内核（原型用）
- * 真实系统中这里调用 model-server 的 PyTorch 模型；
+ * 真实系统中模型侧提供推理；应用端只透传 step/done，前端不直连模型侧；
  * 原型阶段按参考资料中的物理机理式复现推理逻辑，用于验证交互链路。
  * 标注「假设」的系数为资料未给出、由原型补充的取值。
  */
@@ -393,5 +393,131 @@
     return res;
   }
 
-  global.PipelineModels = { run: run };
+  /* ---------------- 展示元数据（对接后端原始 step/done 时使用） ----------------
+   * 后端只透传原始字段（key、level 字符串、数值），中文名/单位/小数位/等级颜色
+   * 统一复用本文件与 agents.js 中已有的映射表，不在后端做翻译。
+   */
+  const OUTPUT_META = {
+    internal_corrosion: {
+      corrosion_rate: { name: '内腐蚀速率', unit: 'mm/a', digits: 3 }
+    },
+    external_corrosion: {
+      corrosion_rate: { name: '外腐蚀速率', unit: 'mm/a', digits: 3 }
+    },
+    hydrogen_fracture: {
+      intercept: { name: '驱动力曲线截距', unit: '—', digits: 3, hint: '−log₁₀(C)' },
+      slope: { name: '驱动力曲线斜率', unit: '—', digits: 3, hint: 'Paris 指数 m' }
+    },
+    weld_fracture: {
+      intercept: { name: 'J-R 曲线截距 J_ic', unit: 'kJ/m²', digits: 2, hint: '起裂韧性' },
+      slope: { name: 'J-R 曲线斜率 dJ/dΔa', unit: 'kJ/m³', digits: 1, hint: '撕裂阻力' }
+    }
+  };
+
+  const DERIVED_META = {
+    base_rate: { name: '基线速率 V_base', unit: 'mm/a' },
+    factor_product: { name: '修正项乘积', unit: '×' },
+    raw_rate: { name: '截断前原始值', unit: 'mm/a' },
+    C: { name: '材料常数 C', unit: '—' },
+    sigma_hoop: { name: '环向应力 σ_hoop', unit: 'MPa' },
+    yield_ratio: { name: '屈强比', unit: '—' },
+    a_crit: { name: '临界裂纹深度 a_c', unit: 'mm' },
+    K: { name: '应力强度因子 K', unit: 'MPa√m' },
+    K_mat: { name: '断裂韧性 K_mat', unit: 'MPa√m' },
+    utilization: { name: 'FAD 利用率 K/K_mat', unit: '—' }
+  };
+
+  const FACTOR_NAMES = {
+    internal_corrosion: {
+      f_T: 'f_T 温度（FeCO₃ 膜保护）', f_H2S: 'f_H₂S 硫化氢', f_velocity: 'f_velocity 流速',
+      f_flowregime: 'f_flowregime 流型', f_sand: 'f_sand 冲蚀', f_watercut: 'f_watercut 含水率',
+      f_Cr: 'f_Cr 富 Cr 膜', f_grade: 'f_grade 钢级', f_micro: 'f_micro 显微组织',
+      f_weld: 'f_weld 焊接接头', f_MIC: 'f_MIC 微生物', f_Cl: 'f_Cl 氯离子',
+      f_O2: 'f_O₂ 氧含量', f_pH: 'f_pH 酸碱度'
+    },
+    external_corrosion: {
+      f_pH: 'f_pH 土壤酸碱度', f_moisture: 'f_moisture 含水率', f_Cl: 'f_Cl 土壤氯离子',
+      f_redox: 'f_redox 氧化还原', f_temp: 'f_temp 温度', f_grade: 'f_grade 钢级',
+      f_residual: 'f_residual 残余应力', f_coating: 'f_coating 涂层屏障', f_cp: 'f_cp 阴极保护',
+      f_stray: 'f_stray 杂散电流', f_srb: 'f_srb 微生物'
+    }
+  };
+
+  const LEVELS = {
+    internal_corrosion: [
+      { label: '轻微', color: '#10b981', desc: '腐蚀速率 < 0.1 mm/a，常规监测即可' },
+      { label: '中等', color: '#f59e0b', desc: '腐蚀速率 0.1–1 mm/a，建议加强在线监测' },
+      { label: '严重', color: '#f97316', desc: '腐蚀速率 1–10 mm/a，需评估剩余寿命并干预' },
+      { label: '极严重', color: '#ef4444', desc: '腐蚀速率 > 10 mm/a，应立即采取控制措施' }
+    ],
+    external_corrosion: [
+      { label: '轻微', color: '#10b981', desc: '腐蚀速率 < 0.1 mm/a，常规监测即可' },
+      { label: '中等', color: '#f59e0b', desc: '腐蚀速率 0.1–1 mm/a，建议加强在线监测' },
+      { label: '严重', color: '#f97316', desc: '腐蚀速率 1–10 mm/a，需评估剩余寿命并干预' },
+      { label: '极严重', color: '#ef4444', desc: '腐蚀速率 > 10 mm/a，应立即采取控制措施' }
+    ],
+    hydrogen_fracture: [
+      { label: '低风险', color: '#10b981', desc: '裂纹扩展速率较低' },
+      { label: '中风险', color: '#f59e0b', desc: '裂纹扩展速率中等，需定期检测' },
+      { label: '高风险', color: '#ef4444', desc: '裂纹扩展指数显著升高，氢脆敏感性高' }
+    ],
+    weld_fracture: [
+      { label: '可接受', color: '#10b981', desc: 'FAD 评定点位于安全区' },
+      { label: '临界', color: '#f59e0b', desc: '接近 FAD 失效曲线，建议复评' },
+      { label: '不可接受', color: '#ef4444', desc: 'FAD 评定点落入失效区，需返修或降压运行' }
+    ]
+  };
+
+  function levelInfo(agentId, payload) {
+    const list = LEVELS[agentId] || [];
+    const label = payload && payload.level;
+    const byLabel = list.filter(function (x) { return x.label === label; })[0];
+    if (byLabel) return byLabel;
+    if (agentId === 'internal_corrosion' || agentId === 'external_corrosion') {
+      const out = payload && payload.outputs && payload.outputs[0];
+      if (out && typeof out.value === 'number') return corrosionLevel(out.value);
+    }
+    return { label: label || '—', color: '#9aa3b2', desc: '' };
+  }
+
+  // 把后端 step.payload 原始结果对象转换为原型 resultHtml 所需结构
+  function resultView(agentId, payload) {
+    const agent = AGENTS[agentId];
+    const meta = OUTPUT_META[agentId] || {};
+    const chart = payload.chart || { type: 'factors' };
+    const factors = (chart.factors || []).map(function (f) {
+      const names = FACTOR_NAMES[agentId] || {};
+      return {
+        name: typeof f.key === 'string' && f.name ? f.name : (names[f.key] || f.key),
+        value: f.value
+      };
+    });
+    return {
+      agentId: agentId,
+      agentName: agent ? agent.name : agentId,
+      mechanism: agent ? agent.mechanism : '',
+      outputs: (payload.outputs || []).map(function (o) {
+        const m = meta[o.key] || { name: o.key, unit: '—' };
+        return { key: o.key, name: m.name, value: o.value, unit: m.unit, digits: m.digits, hint: m.hint };
+      }),
+      level: levelInfo(agentId, payload),
+      derived: (payload.derived || []).map(function (d) {
+        const m = DERIVED_META[d.key] || { name: d.key, unit: '—' };
+        return { key: d.key, name: m.name, value: d.value, unit: m.unit };
+      }),
+      implicit: payload.implicit || [],
+      factors: factors,
+      chart: chart
+    };
+  }
+
+  global.PipelineModels = {
+    run: run,
+    resultView: resultView,
+    levelInfo: levelInfo,
+    OUTPUT_META: OUTPUT_META,
+    DERIVED_META: DERIVED_META,
+    FACTOR_NAMES: FACTOR_NAMES,
+    LEVELS: LEVELS
+  };
 })(window);
